@@ -36,18 +36,6 @@ type Action struct {
 	Grant string
 }
 
-// File is a file that the egress authentication daemon asks the worker to
-// materialize in the action's input root before execution (e.g. a
-// credential-helper configuration file).
-type File struct {
-	// Path is the location of the file, relative to the action's input
-	// root.
-	Path string
-
-	// Contents is the verbatim file content to write.
-	Contents []byte
-}
-
 // Registration is the result of relaying an action's grant to the egress
 // authentication daemon.
 type Registration struct {
@@ -57,12 +45,13 @@ type Registration struct {
 	ActionID string
 
 	// Environment variables to inject into the action's execution
-	// environment (e.g. {"HTTPS_PROXY": "http://127.0.0.1:43521"}).
+	// environment (e.g. {"HTTPS_PROXY": "http://127.0.0.1:43521"}). Any
+	// per-tool config files the action needs (cargo, docker, git) are
+	// materialised by the daemon itself in a shared per-action directory
+	// and referenced from these env vars (CARGO_HOME,
+	// CONTAINERS_REGISTRIES_CONF, GIT_CONFIG_GLOBAL); the worker does
+	// not write into the action's input root.
 	Environment map[string]string
-
-	// Files to materialize in the action's input root before execution.
-	// May be empty.
-	Files []File
 }
 
 // Relay registers and releases per-action egress authentication against

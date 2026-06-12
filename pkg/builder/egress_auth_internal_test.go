@@ -6,8 +6,6 @@ import (
 
 	"github.com/buildbarn/bb-remote-execution/pkg/builder/egressauth"
 	"github.com/buildbarn/bb-remote-execution/pkg/proto/remoteworker"
-	"github.com/buildbarn/bb-storage/pkg/filesystem"
-	"github.com/buildbarn/bb-storage/pkg/filesystem/path"
 	"github.com/stretchr/testify/require"
 
 	"google.golang.org/grpc/codes"
@@ -115,55 +113,5 @@ func TestApplyEgressAuth(t *testing.T) {
 		cleanup()
 		require.Empty(t, relay.released, "Release must not be called when registration failed")
 		require.Empty(t, environmentVariables)
-	})
-}
-
-// fakeWritableDirectory is a minimal filesystem.Directory that records
-// files written through OpenWrite. Only the methods writeEgressAuthFile
-// exercises are implemented; the embedded nil interface panics on any
-// other call, keeping the fake honest.
-type fakeWritableDirectory struct {
-	filesystem.Directory
-	written map[string][]byte
-}
-
-func (d *fakeWritableDirectory) OpenWrite(name path.Component, _ filesystem.CreationMode) (filesystem.FileWriter, error) {
-	return &fakeFileWriter{dir: d, name: name.String()}, nil
-}
-
-type fakeFileWriter struct {
-	filesystem.FileWriter
-	dir  *fakeWritableDirectory
-	name string
-	buf  []byte
-}
-
-func (w *fakeFileWriter) WriteAt(p []byte, _ int64) (int, error) {
-	w.buf = append(w.buf, p...)
-	return len(p), nil
-}
-
-func (w *fakeFileWriter) Close() error {
-	w.dir.written[w.name] = w.buf
-	return nil
-}
-
-// TestWriteEgressAuthFile verifies daemon-supplied file paths cannot
-// escape the input root, and that a root-level file is written verbatim.
-func TestWriteEgressAuthFile(t *testing.T) {
-	t.Run("RejectsUnsafePaths", func(t *testing.T) {
-		// Each path is rejected by validation before the directory is
-		// touched, so a nil root is never dereferenced.
-		for _, unsafe := range []string{"../escape", "/abs/path", "a/../b", "a/./b", ".", "..", "sub/", ""} {
-			err := writeEgressAuthFile(nil, egressauth.File{Path: unsafe, Contents: []byte("x")})
-			require.Errorf(t, err, "path %q must be rejected", unsafe)
-		}
-	})
-
-	t.Run("WritesRootLevelFile", func(t *testing.T) {
-		root := &fakeWritableDirectory{written: map[string][]byte{}}
-		contents := []byte("machine example.com login x password y")
-		require.NoError(t, writeEgressAuthFile(root, egressauth.File{Path: ".netrc", Contents: contents}))
-		require.Equal(t, contents, root.written[".netrc"])
 	})
 }

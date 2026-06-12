@@ -32,21 +32,17 @@ type registerRequest struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
-// registerResponseFile is a single entry of the optional "files" array in
-// a successful "POST /actions" response. Contents is a PLAINTEXT string:
-// the daemon emits the file body verbatim (e.g. a cargo/docker/git config),
-// not base64. Declaring it []byte would make encoding/json apply
-// base64-StdEncoding decoding and corrupt (or reject) the plaintext.
-type registerResponseFile struct {
-	Path     string `json:"path"`
-	Contents string `json:"contents"`
-}
-
-// registerResponse is the body of a successful "POST /actions".
+// registerResponse is the body of a successful "POST /actions". The
+// daemon materialises any per-tool helper files (cargo, docker, git)
+// itself in a shared per-action directory and points the action at them
+// via Environment entries (CARGO_HOME, CONTAINERS_REGISTRIES_CONF,
+// GIT_CONFIG_GLOBAL); there is no file payload over this socket. The
+// daemon may still emit a "files" key in the JSON body for older
+// clients — Go's JSON decoder ignores unknown fields, so it is dropped
+// here transparently.
 type registerResponse struct {
-	ActionID    string                 `json:"action_id"`
-	Environment map[string]string      `json:"env"`
-	Files       []registerResponseFile `json:"files"`
+	ActionID    string            `json:"action_id"`
+	Environment map[string]string `json:"env"`
 }
 
 // socketRelay talks the egress-authd control protocol over a Unix domain
@@ -110,19 +106,10 @@ func (r *socketRelay) Register(ctx context.Context, action Action) (*Registratio
 	if parsed.ActionID == "" {
 		return nil, status.Error(codes.Internal, "Egress authentication daemon returned an empty action ID")
 	}
-	registration := &Registration{
+	return &Registration{
 		ActionID:    parsed.ActionID,
 		Environment: parsed.Environment,
-	}
-	for _, f := range parsed.Files {
-		registration.Files = append(registration.Files, File{
-			Path: f.Path,
-			// The daemon sends plaintext contents; File.Contents is []byte
-			// (it is written verbatim to the input root), so convert.
-			Contents: []byte(f.Contents),
-		})
-	}
-	return registration, nil
+	}, nil
 }
 
 func (r *socketRelay) Release(ctx context.Context, actionID string) error {

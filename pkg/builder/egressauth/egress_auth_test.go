@@ -64,7 +64,6 @@ func TestSocketRelayRegisterRelease(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "act-123", reg.ActionID)
 	require.Equal(t, map[string]string{"HTTPS_PROXY": "http://127.0.0.1:43521"}, reg.Environment)
-	require.Empty(t, reg.Files)
 
 	// The relayed grant matches what was registered, and an expiry is set.
 	require.Equal(t, "signed.jwt.grant", gotRegister.Grant)
@@ -75,59 +74,27 @@ func TestSocketRelayRegisterRelease(t *testing.T) {
 	require.NoError(t, relay.Release(context.Background(), "act-123"))
 }
 
-func TestSocketRelayRegisterWithFiles(t *testing.T) {
+// TestSocketRelayIgnoresLegacyFilesField asserts the relay is tolerant
+// of an older daemon that still emits a "files" array in the response —
+// the field is dropped on decode and does not affect the registration.
+// This guards the rollout window when a worker on the new build is
+// pointed at a daemon on the old build.
+func TestSocketRelayIgnoresLegacyFilesField(t *testing.T) {
 	socket := startControlServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		require.Equal(t, http.MethodPost, r.Method)
-		require.Equal(t, "/actions", r.URL.Path)
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"action_id":  "act-files",
-			"proxy_port": 1234,
-			"env":        map[string]string{"HTTPS_PROXY": "http://127.0.0.1:1234"},
-			// The daemon emits PLAINTEXT file contents (verbatim config
-			// bodies), not base64. The relay reads the JSON string and
-			// converts it to the []byte File.Contents written to the input
-			// root.
+			"action_id": "act-legacy",
+			"env":       map[string]string{"HTTPS_PROXY": "http://127.0.0.1:5000"},
 			"files": []map[string]any{
 				{"path": ".netrc", "contents": "machine example.com login x password y"},
 			},
 		})
 	}))
-
 	relay := egressauth.NewSocketRelay(socket, time.Hour, clock.SystemClock)
 	reg, err := relay.Register(context.Background(), egressauth.Action{Grant: "g"})
 	require.NoError(t, err)
-	require.Equal(t, "act-files", reg.ActionID)
-	require.Len(t, reg.Files, 1)
-	require.Equal(t, ".netrc", reg.Files[0].Path)
-	require.Equal(t, []byte("machine example.com login x password y"), reg.Files[0].Contents)
-}
-
-// TestSocketRelayRegisterPreservesPlaintextConfig locks in the plaintext
-// contents contract with a realistic config body (TOML with brackets,
-// '=', and newlines). Under the previous []byte typing encoding/json
-// would attempt base64-StdEncoding decoding and either corrupt this or
-// fail outright; as a plaintext string it must round-trip verbatim.
-func TestSocketRelayRegisterPreservesPlaintextConfig(t *testing.T) {
-	const cargoConfig = "[source.crates-io]\nreplace-with = \"egress-authd\"\n\n[source.egress-authd]\nregistry = \"sparse+http://127.0.0.1:1234/registry-cargo/\"\n"
-	socket := startControlServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"action_id":  "act-toml",
-			"proxy_port": 1234,
-			"env":        map[string]string{},
-			"files": []map[string]any{
-				{"path": ".cargo/config.toml", "contents": cargoConfig},
-			},
-		})
-	}))
-
-	relay := egressauth.NewSocketRelay(socket, time.Hour, clock.SystemClock)
-	reg, err := relay.Register(context.Background(), egressauth.Action{Grant: "g"})
-	require.NoError(t, err)
-	require.Len(t, reg.Files, 1)
-	require.Equal(t, ".cargo/config.toml", reg.Files[0].Path)
-	require.Equal(t, []byte(cargoConfig), reg.Files[0].Contents)
+	require.Equal(t, "act-legacy", reg.ActionID)
+	require.Equal(t, "http://127.0.0.1:5000", reg.Environment["HTTPS_PROXY"])
 }
 
 func TestSocketRelayRegisterServerError(t *testing.T) {
