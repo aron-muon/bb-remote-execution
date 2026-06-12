@@ -3,7 +3,6 @@ package builder
 import (
 	"context"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -394,17 +393,26 @@ const egressAuthReleaseTimeout = 10 * time.Second
 // applyEgressAuth relays a client-supplied delegation grant to the
 // egress-authd sidecar -- when egress authentication is enabled and a
 // grant header is present in auxiliaryMetadata -- and injects the proxy
-// environment variables the daemon returns into environmentVariables, plus
-// any returned files into inputRootDirectory. It returns a cleanup
-// function that releases the registration; the function is always non-nil
-// and safe to call even when nothing was registered.
+// environment variables the daemon returns into environmentVariables. It
+// returns a cleanup function that releases the registration; the
+// function is always non-nil and safe to call even when nothing was
+// registered.
 //
 // The grant is relayed out-of-band only: it is never written to
 // environmentVariables, the command, the input root, or the action
-// digest. When egress authentication is disabled or no grant header is
-// present, the action runs normally (fail-open): cleanup is a no-op and no
-// error is returned.
-func (be *localBuildExecutor) applyEgressAuth(ctx context.Context, auxiliaryMetadata []*anypb.Any, environmentVariables map[string]string, inputRootDirectory BuildDirectory) (func(), error) {
+// digest. Per-tool helper files the daemon needs to deliver (cargo,
+// docker, git) are materialised by the daemon ITSELF in a shared
+// per-action directory and referenced from env entries (CARGO_HOME,
+// CONTAINERS_REGISTRIES_CONF, GIT_CONFIG_GLOBAL); the worker does not
+// touch the action's input root. When egress authentication is disabled
+// or no grant header is present, the action runs normally (fail-open):
+// cleanup is a no-op and no error is returned.
+//
+// inputRootDirectory remains in the signature for symmetry with the
+// rest of the executor pipeline (and so a future need to compose
+// per-action material into the input root has an obvious place to
+// hang); it is intentionally unused today.
+func (be *localBuildExecutor) applyEgressAuth(ctx context.Context, auxiliaryMetadata []*anypb.Any, environmentVariables map[string]string, _ BuildDirectory) (func(), error) {
 	noCleanup := func() {}
 	if be.egressAuthRelay == nil {
 		return noCleanup, nil
@@ -433,92 +441,7 @@ func (be *localBuildExecutor) applyEgressAuth(ctx context.Context, auxiliaryMeta
 	for name, value := range registration.Environment {
 		environmentVariables[name] = value
 	}
-	// Materialize any files the daemon asked for (e.g. a credential-helper
-	// config) into the action's input root before the action runs. These
-	// files are required for authenticated egress to function, so a write
-	// failure fails the action (the registration is still released via the
-	// returned cleanup).
-	if err := writeEgressAuthFiles(inputRootDirectory, registration.Files); err != nil {
-		return cleanup, util.StatusWrap(err, "Failed to write egress authentication files into input root")
-	}
 	return cleanup, nil
-}
-
-// writeEgressAuthFiles materializes the files returned by the egress
-// authentication daemon into the action's input root, prior to execution.
-//
-// Files are written through the filesystem.Directory interface, so this
-// is supported for POSIX-backed (naive) build directories. The grant is
-// never among these files: the daemon only ever returns non-secret helper
-// material (e.g. a credential-helper configuration that points the
-// action's tooling at the loopback proxy).
-func writeEgressAuthFiles(inputRootDirectory BuildDirectory, files []egressauth.File) error {
-	if len(files) == 0 {
-		return nil
-	}
-	writableRoot, ok := any(inputRootDirectory).(filesystem.Directory)
-	if !ok {
-		return status.Error(codes.Unimplemented, "The build directory does not support writing egress authentication files")
-	}
-	for _, file := range files {
-		if err := writeEgressAuthFile(writableRoot, file); err != nil {
-			return util.StatusWrapf(err, "Failed to write %#v", file.Path)
-		}
-	}
-	return nil
-}
-
-// writeEgressAuthFile writes a single file (creating any parent
-// directories) at a path relative to the input root. The path is
-// interpreted as a slash-separated relative path; absolute paths and "."
-// or ".." components are rejected so a file can never escape the input
-// root.
-func writeEgressAuthFile(root filesystem.Directory, file egressauth.File) error {
-	parts := strings.Split(file.Path, "/")
-	dirComponents := make([]path.Component, 0, len(parts))
-	for _, part := range parts[:len(parts)-1] {
-		if part == "" || part == "." || part == ".." {
-			return status.Errorf(codes.InvalidArgument, "Invalid path component %#v", part)
-		}
-		component, ok := path.NewComponent(part)
-		if !ok {
-			return status.Errorf(codes.InvalidArgument, "Invalid path component %#v", part)
-		}
-		dirComponents = append(dirComponents, component)
-	}
-	fileNameStr := parts[len(parts)-1]
-	if fileNameStr == "" || fileNameStr == "." || fileNameStr == ".." {
-		return status.Errorf(codes.InvalidArgument, "Invalid file name %#v", fileNameStr)
-	}
-	fileName, ok := path.NewComponent(fileNameStr)
-	if !ok {
-		return status.Errorf(codes.InvalidArgument, "Invalid file name %#v", fileNameStr)
-	}
-
-	// Descend into (creating as needed) each intermediate directory,
-	// then write the final component as a regular file.
-	dir := filesystem.NopDirectoryCloser(root)
-	defer func() { dir.Close() }()
-	for _, component := range dirComponents {
-		if err := dir.Mkdir(component, 0o777); err != nil && !os.IsExist(err) {
-			return util.StatusWrapf(err, "Failed to create directory %#v", component.String())
-		}
-		child, err := dir.EnterDirectory(component)
-		if err != nil {
-			return util.StatusWrapf(err, "Failed to enter directory %#v", component.String())
-		}
-		dir.Close()
-		dir = child
-	}
-	w, err := dir.OpenWrite(fileName, filesystem.CreateReuse(0o644))
-	if err != nil {
-		return err
-	}
-	defer w.Close()
-	if _, err := w.WriteAt(file.Contents, 0); err != nil {
-		return err
-	}
-	return nil
 }
 
 type serverLogsDirectoryUploader struct {
