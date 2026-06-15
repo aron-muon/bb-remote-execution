@@ -143,9 +143,17 @@ func main() {
 					// prevent recurring traffic spikes.
 					return random.Duration(generator, 2*time.Minute)
 				},
-				WorkerTaskRetryCount:                9,
-				WorkerLostTaskRetryCount:            5,
-				WorkerWithNoSynchronizationsTimeout: time.Minute,
+				WorkerTaskRetryCount:     9,
+				WorkerLostTaskRetryCount: 5,
+				// 130s, not 60s: an IDLE worker may legitimately skip
+				// synchronizing for up to GetIdleWorkerSynchronizationInterval's
+				// max (random 0-120s above), so a 60s timeout false-positive
+				// reaps live idle workers (harmless re-register, but needless
+				// churn + a brief pool dip). 130s > 120s eliminates that. An
+				// EXECUTING worker syncs every BusyWorkerSynchronizationInterval
+				// (10s), so a genuinely dead executing worker is still detected
+				// within ~130s and its task requeued (WorkerLostTaskRetryCount).
+				WorkerWithNoSynchronizationsTimeout: 130 * time.Second,
 				ForwardRequestHeaders:               configuration.ForwardRequestHeaders,
 			},
 			int(configuration.MaximumMessageSizeBytes),

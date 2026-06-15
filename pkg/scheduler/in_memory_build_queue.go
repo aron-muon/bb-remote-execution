@@ -98,6 +98,23 @@ var (
 			Help:      "Number of times tasks were scheduled, either by calling Execute() or through initial size class selection retries.",
 		},
 		[]string{"instance_name_prefix", "platform", "size_class", "assignment", "do_not_cache"})
+	// operations_in_flight_current is a live gauge of in-flight tasks
+	// (queued + executing). It is Inc'd wherever tasks_scheduled_total is
+	// Inc'd (registerQueuedStageStarted) and Dec'd wherever the
+	// tasks_executing_duration_seconds _count is Inc'd
+	// (registerExecutingStageFinished), so it equals
+	// (tasks_scheduled_total - tasks_executing_duration_seconds_count) at all
+	// times — but as a single gauge KEDA can read without subtracting two
+	// histogram _count series (which scrape-races and can momentarily read
+	// negative / vanish). The L1.5 half of the scaledown-mid-action wedge fix.
+	inMemoryBuildQueueOperationsInFlightCurrent = prometheus.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "buildbarn",
+			Subsystem: "builder",
+			Name:      "in_memory_build_queue_operations_in_flight_current",
+			Help:      "Current number of in-flight tasks (queued + executing) per size class queue.",
+		},
+		[]string{"instance_name_prefix", "platform", "size_class"})
 	inMemoryBuildQueueTasksQueuedDurationSeconds = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
 			Namespace: "buildbarn",
@@ -336,6 +353,7 @@ func NewInMemoryBuildQueue(contentAddressableStorage blobstore.BlobAccess, clock
 		prometheus.MustRegister(inMemoryBuildQueueInvocationsRemovedTotal)
 
 		prometheus.MustRegister(inMemoryBuildQueueTasksScheduledTotal)
+		prometheus.MustRegister(inMemoryBuildQueueOperationsInFlightCurrent)
 		prometheus.MustRegister(inMemoryBuildQueueTasksQueuedDurationSeconds)
 		prometheus.MustRegister(inMemoryBuildQueueTasksExecutingDurationSeconds)
 		prometheus.MustRegister(inMemoryBuildQueueTasksExecutingRetries)
@@ -1474,6 +1492,7 @@ func (pq *platformQueue) addSizeClassQueue(bq *InMemoryBuildQueue, sizeClass uin
 		tasksExecutingDurationSeconds: inMemoryBuildQueueTasksExecutingDurationSeconds.MustCurryWith(platformLabels),
 		tasksExecutingRetries:         inMemoryBuildQueueTasksExecutingRetries.MustCurryWith(platformLabels),
 		tasksCompletedDurationSeconds: inMemoryBuildQueueTasksCompletedDurationSeconds.WithLabelValues(instanceNamePrefix, platformStr, sizeClassStr),
+		operationsInFlightCurrent:     inMemoryBuildQueueOperationsInFlightCurrent.WithLabelValues(instanceNamePrefix, platformStr, sizeClassStr),
 
 		workersCreatedTotal:          inMemoryBuildQueueWorkersCreatedTotal.WithLabelValues(instanceNamePrefix, platformStr, sizeClassStr),
 		workersTerminatingTotal:      inMemoryBuildQueueWorkersTerminatingTotal.WithLabelValues(instanceNamePrefix, platformStr, sizeClassStr),
@@ -1563,6 +1582,7 @@ type sizeClassQueue struct {
 	tasksExecutingDurationSeconds prometheus.ObserverVec
 	tasksExecutingRetries         prometheus.ObserverVec
 	tasksCompletedDurationSeconds prometheus.Observer
+	operationsInFlightCurrent     prometheus.Gauge
 
 	workersCreatedTotal          prometheus.Counter
 	workersTerminatingTotal      prometheus.Counter
@@ -2756,6 +2776,11 @@ func (t *task) registerQueuedStageStarted(bq *InMemoryBuildQueue, tasksScheduled
 	} else {
 		tasksScheduledCounterVec.doNotCacheFalse.Inc()
 	}
+	// Mirror tasks_scheduled_total into the live in-flight gauge (paired with
+	// the Dec in registerExecutingStageFinished). A re-schedule (requeue /
+	// size-class retry) Inc's here after that path's Dec, so an in-flight task
+	// nets zero — exactly tracking queued+executing.
+	t.getCurrentSizeClassQueue().operationsInFlightCurrent.Inc()
 	t.currentStageStartTime = bq.now
 }
 
@@ -2773,6 +2798,10 @@ func (t *task) registerExecutingStageFinished(bq *InMemoryBuildQueue, result, gr
 	scq := t.getCurrentSizeClassQueue()
 	scq.tasksExecutingDurationSeconds.WithLabelValues(result, grpcCode).Observe(bq.now.Sub(t.currentStageStartTime).Seconds())
 	scq.tasksExecutingRetries.WithLabelValues(result, grpcCode).Observe(float64(t.retryCount))
+	// Mirror tasks_executing_duration_seconds _count into the live in-flight
+	// gauge (paired with the Inc in registerQueuedStageStarted). Fires for
+	// completion, worker-loss requeue, and size-class retry alike.
+	scq.operationsInFlightCurrent.Dec()
 	t.currentStageStartTime = bq.now
 }
 
