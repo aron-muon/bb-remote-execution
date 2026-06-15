@@ -144,6 +144,7 @@ func main() {
 					return random.Duration(generator, 2*time.Minute)
 				},
 				WorkerTaskRetryCount:                9,
+				WorkerLostTaskRetryCount:            5,
 				WorkerWithNoSynchronizationsTimeout: time.Minute,
 				ForwardRequestHeaders:               configuration.ForwardRequestHeaders,
 			},

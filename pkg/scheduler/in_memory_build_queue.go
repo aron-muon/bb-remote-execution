@@ -210,6 +210,21 @@ type InMemoryBuildQueueConfiguration struct {
 	// crash-looping a worker indefinitely.
 	WorkerTaskRetryCount int
 
+	// WorkerLostTaskRetryCount specifies how many times a task whose
+	// worker disappeared mid-execution (e.g. an autoscaler scaled the
+	// fleet down, a spot node was reclaimed, or the pod OOMed) may be
+	// re-queued onto a healthy worker before giving up. Re-queueing
+	// keeps the client's Execute()/WaitExecution() stream alive across
+	// an EXECUTING -> QUEUED -> EXECUTING transition, so a mid-action
+	// kill is transparently recovered instead of failing the build with
+	// an embedded codes.Unavailable that Bazel does not retry
+	// (bazel#8320) and that may never reach a client whose stream is
+	// held open behind a load balancer. 0 disables re-queueing (the
+	// upstream behavior: fail the task with Unavailable immediately).
+	// The bound prevents a genuinely poison task that reliably kills its
+	// worker from re-queueing forever.
+	WorkerLostTaskRetryCount int
+
 	// WorkerWithNoSynchronizationsTimeout specifies how long a
 	// worker may remain registered by InMemoryBuildQueue when no
 	// Synchronize() calls are received.
@@ -1610,9 +1625,22 @@ func (scq *sizeClassQueue) removeStaleWorker(bq *InMemoryBuildQueue, workerKey w
 		scq.workersRemovedIdleTotal.Inc()
 	} else {
 		scq.workersRemovedExecutingTotal.Inc()
-		t.complete(bq, &remoteexecution.ExecuteResponse{
+		lostResponse := &remoteexecution.ExecuteResponse{
 			Status: status.Newf(codes.Unavailable, "Worker %s disappeared while task was executing", workerKey).Proto(),
-		}, false)
+		}
+		// Re-queue the task onto a healthy worker (over the same
+		// operations/stream) instead of failing it, so a worker that is
+		// killed mid-action — by an autoscaler scale-down, spot
+		// reclamation, or an OOM kill — is transparently recovered
+		// rather than wedging/failing the client. Bounded by
+		// WorkerLostTaskRetryCount so a genuinely poison task that
+		// reliably kills its worker eventually fails terminally.
+		if t.lostRetryCount < bq.configuration.WorkerLostTaskRetryCount {
+			t.lostRetryCount++
+			t.requeueAfterWorkerLoss(bq, lostResponse)
+		} else {
+			t.complete(bq, lostResponse, false)
+		}
 	}
 	w.clearLastInvocation()
 	delete(scq.workers, workerKey)
@@ -2389,6 +2417,12 @@ type task struct {
 	currentWorker *worker
 	retryCount    int
 
+	// lostRetryCount specifies how many times this task has been
+	// re-queued because its executing worker disappeared (distinct
+	// from retryCount, which counts redundant same-worker starts).
+	// Bounded by WorkerLostTaskRetryCount.
+	lostRetryCount int
+
 	expectedDuration        time.Duration
 	initialSizeClassLearner initialsizeclass.Learner
 	mayExistWithoutWaiters  bool
@@ -2660,6 +2694,58 @@ func (t *task) complete(bq *InMemoryBuildQueue, executeResponse *remoteexecution
 			}
 		}
 	}
+}
+
+// requeueAfterWorkerLoss returns a task whose worker disappeared
+// mid-execution back to the QUEUED stage, so that it is re-dispatched to a
+// healthy worker over the SAME operations. Clients calling Execute() or
+// WaitExecution() observe a non-final EXECUTING -> QUEUED -> EXECUTING
+// transition and never receive a terminal failure — unlike
+// complete(Unavailable, false), whose embedded codes.Unavailable is not
+// retried by Bazel (bazel#8320) and may never reach a client whose stream is
+// held open behind a load balancer.
+//
+// This must only be called for a task in the EXECUTING stage. It mirrors the
+// executing-state unwind in complete() (setLastInvocation, then
+// decrementExecutingWorkersCount, then detach the worker) followed by the
+// re-schedule that complete() already performs for the size-class learner.
+// The caller (removeStaleWorker) runs w.clearLastInvocation() afterwards,
+// which balances the setLastInvocation() done here.
+func (t *task) requeueAfterWorkerLoss(bq *InMemoryBuildQueue, lostResponse *remoteexecution.ExecuteResponse) {
+	currentSCQ := t.getCurrentSizeClassQueue()
+	w := t.currentWorker
+
+	// The worker did not complete the task, so move it back to the initial
+	// state associated with the root invocation. There is no point in
+	// offering any locality/stickiness toward a worker that is gone.
+	w.setLastInvocation(&currentSCQ.rootInvocation)
+	for i := range t.operations {
+		i.decrementExecutingWorkersCount(bq, t.currentWorker)
+	}
+	t.currentWorker.currentTask = nil
+	t.currentWorker = nil
+
+	// Record that the EXECUTING stage finished (with the worker-loss
+	// status, so the metric labels match the equivalent complete() path).
+	// getStage() now reports QUEUED (currentWorker == nil).
+	result, grpcCode := re_builder.GetResultAndGRPCCodeFromExecuteResponse(lostResponse)
+	t.registerExecutingStageFinished(bq, result, grpcCode)
+
+	// decrementExecutingWorkersCount() may have removed now-empty
+	// invocations from the tree. Re-resolve each operation's invocation in
+	// the same size class queue (re-creating any that were removed) before
+	// re-scheduling, mirroring complete()'s size-class re-schedule path —
+	// otherwise schedule() would enqueue into a detached invocation and the
+	// operation would never be handed to a worker.
+	operations := t.operations
+	t.operations = make(map[*invocation]*operation, len(operations))
+	for oldI, o := range operations {
+		i := currentSCQ.getOrCreateInvocation(bq, oldI.invocationKeys)
+		t.operations[i] = o
+		o.invocation = i
+	}
+	t.schedule(bq)
+	t.reportNonFinalStageChange()
 }
 
 // registerQueuedStageStarted updates Prometheus metrics related to the
